@@ -3930,6 +3930,14 @@ private let ezm7EncodeWithExternalStore:
     encodedSize[0] = 8 + 8  // Start offset, length.
     encoded.storeBytes(of: offset, as: UInt64.self)
     (encoded + MemoryLayout<UInt64>.size).storeBytes(of: UInt64(length), as: UInt64.self)
+    // Mark the row external, as every other `…EncodeWithExternalStore` does. Without it the row
+    // read back as inline ezm7 and its 16-byte offset and length were decoded as compressed data
+    // (a wild write in `ezm7Decode`); the engine's next external-store rewrite then re-encoded
+    // that garbage, losing the weights. Matrices reach this as the `…AndEzm7` fallback of the
+    // Hadamard codecs, for rows that don't divide into the rotation's 256-value blocks.
+    if let identifier = identifier {
+      identifier[0] = identifier[0] | 0x1000_0000
+    }
     return 1
   }
 
