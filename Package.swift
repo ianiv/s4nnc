@@ -22,7 +22,7 @@ let package = Package(
   ],
   dependencies: [
     .package(
-      url: "https://github.com/liuliu/ccv.git", revision: "aa1174828ceb0c0dad481397560ef0f4bf60b4f1"
+      url: "https://github.com/ianiv/ccv.git", revision: "fa38f90dd291258cb127bf74a89ab024f10a93db"
     ),
     .package(
       url: "https://github.com/weiyanlin117/swift-fpzip-support.git",
