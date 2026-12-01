@@ -1803,6 +1803,58 @@ private let i8xEncode:
     return 1
   }
 
+/// Plain row-wise int8 of the rows rotated by H256 (W R): GEMM rotates the activations to match
+/// (`CCV_NNC_QX_8I_ROWWISE_HADAMARD_256` in the tensor's reserved field).
+private let i8xEncodeHadamard256:
+  @convention(c) (
+    UnsafeRawPointer?, Int, Int32, UnsafePointer<Int32>?, Int32, UnsafeMutableRawPointer?,
+    UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?,
+    UnsafeMutablePointer<ccv_nnc_tensor_param_t>?, UnsafeMutablePointer<UInt32>?
+  ) -> Int32 = {
+    data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+    identifier
+    in
+    guard
+      dataType == Int32(CCV_64F) || dataType == Int32(CCV_32F) || dataType == Int32(CCV_16F)
+        || dataType == Int32(CCV_16BF)
+    else { return 0 }
+    guard let data = data, let dimensions = dimensions, let encoded = encoded,
+      let encodedSize = encodedSize, dimensionCount > 1
+    else { return 0 }
+    let rowLength = Int(dimensions[Int(dimensionCount) - 1])
+    guard rowLength > 0, rowLength % 256 == 0 else { return 0 }
+    var numberOfElements = Int(dimensions[0])
+    for i in 1..<Int(dimensionCount) {
+      numberOfElements *= Int(dimensions[i])
+    }
+    let quantizedSize = ccv_nnc_quantize_8i_rowwise_hadamard_256(
+      data, dataType, Int32(CCV_TENSOR_CPU_MEMORY), numberOfElements, rowLength, encoded,
+      encodedSize[0])
+    guard quantizedSize > 0 else { return 0 }
+    encodedSize[0] = quantizedSize
+    identifier?[0] = 0x8a1e9b | i8xHadamard256Identifier
+    return 1
+  }
+
+private let i8xAndEzm7EncodeHadamard256:
+  @convention(c) (
+    UnsafeRawPointer?, Int, Int32, UnsafePointer<Int32>?, Int32, UnsafeMutableRawPointer?,
+    UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?,
+    UnsafeMutablePointer<ccv_nnc_tensor_param_t>?, UnsafeMutablePointer<UInt32>?
+  ) -> Int32 = {
+    data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+    identifier
+    in
+    guard
+      i8xEncodeHadamard256(
+        data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+        identifier) == 0
+    else { return 1 }
+    return ezm7Encode(
+      data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+      identifier)
+  }
+
 private let i8xDecode:
   @convention(c) (
     UnsafeRawPointer?, Int, Int32, UnsafePointer<Int32>?, Int32, UInt32, UnsafeMutableRawPointer?,
@@ -1812,7 +1864,8 @@ private let i8xDecode:
     data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params, tensorOut,
     decoded, decodedSize
     in
-  guard identifier == 0x8a1e9b else { return 0 }
+  guard identifier & 0x0fff_ffff & ~i8xHadamard256Identifier == 0x8a1e9b else { return 0 }
+  let hadamard256 = (identifier & i8xHadamard256Identifier) != 0
   guard
     dataType == Int32(CCV_64F) || dataType == Int32(CCV_32F) || dataType == Int32(CCV_16F)
       || dataType == Int32(CCV_16BF)
@@ -1866,6 +1919,10 @@ private let i8xDecode:
       partialData, dataType, Int32(CCV_TENSOR_CPU_MEMORY), partialDataSize, rowLength, decoded,
       maxDecodedElements)
   }
+  if hadamard256 {
+    // H256 is its own inverse: rotating the dequantized W R gives W back.
+    ccv_nnc_8i_rowwise_hadamard_256_rows(decoded, dataType, maxDecodedElements, rowLength)
+  }
   decodedSize[0] = maxDecodedElements * elementSize
   return 1
 }
@@ -1879,7 +1936,7 @@ private let i8xDecodeJit:
     data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params, tensorOut,
     decoded, decodedSize
     in
-  guard identifier == 0x8a1e9b else { return 0 }
+  guard identifier & 0x0fff_ffff & ~i8xHadamard256Identifier == 0x8a1e9b else { return 0 }
   guard
     dataType == Int32(CCV_64F) || dataType == Int32(CCV_32F) || dataType == Int32(CCV_16F)
       || dataType == Int32(CCV_16BF)
@@ -1909,7 +1966,11 @@ private let i8xDecodeJit:
       data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
       tensorOut, decoded, decodedSize)
   }
-  let rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+  var rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+  if (identifier & i8xHadamard256Identifier) != 0 {
+    // Stored as W R; GEMM rotates the activations (`ccv_nnc_gemm_mps.m`).
+    rowwiseParams.reserved = Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+  }
   let encodedDataSize = ccv_nnc_tensor_data_size_without_padding(rowwiseParams)
   guard dataSize >= encodedDataSize && decodedSize[0] >= encodedDataSize else {
     return i8xDecode(
@@ -3464,6 +3525,25 @@ private let i8xAndEzm7EncodeWithExternalStore:
       identifier)
   }
 
+private let i8xAndEzm7EncodeWithExternalStoreHadamard256:
+  @convention(c) (
+    UnsafeRawPointer?, Int, Int32, UnsafePointer<Int32>?, Int32, UnsafeMutableRawPointer?,
+    UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?,
+    UnsafeMutablePointer<ccv_nnc_tensor_param_t>?, UnsafeMutablePointer<UInt32>?
+  ) -> Int32 = {
+    data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+    identifier
+    in
+    guard
+      i8xEncodeWithExternalStoreHadamard256(
+        data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+        identifier) == 0
+    else { return 1 }
+    return ezm7EncodeWithExternalStore(
+      data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+      identifier)
+  }
+
 private func i8xXAndEzm7EncodeWithExternalStore(
   format: Int32, _ data: UnsafeRawPointer?, _ dataSize: Int, _ dataType: Int32,
   _ dimensions: UnsafePointer<Int32>?, _ dimensionCount: Int32,
@@ -3985,6 +4065,32 @@ private let i8xEncodeWithExternalStore:
     in
     guard let encoded = encoded, let encodedSize = encodedSize,
       i8xEncode(
+        data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+        identifier) != 0
+    else { return 0 }
+    let store = Unmanaged<DynamicGraph._Store>.fromOpaque(context!).takeUnretainedValue()
+    let length = encodedSize[0]
+    guard let offset = store.writeBytes(encoded, length: length) else { return 0 }
+    encodedSize[0] = 8 + 8  // Start offset, length.
+    encoded.storeBytes(of: offset, as: UInt64.self)
+    (encoded + MemoryLayout<UInt64>.size).storeBytes(of: UInt64(length), as: UInt64.self)
+    if let identifier = identifier {
+      identifier[0] = identifier[0] | 0x1000_0000
+    }
+    return 1
+  }
+
+private let i8xEncodeWithExternalStoreHadamard256:
+  @convention(c) (
+    UnsafeRawPointer?, Int, Int32, UnsafePointer<Int32>?, Int32, UnsafeMutableRawPointer?,
+    UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?,
+    UnsafeMutablePointer<ccv_nnc_tensor_param_t>?, UnsafeMutablePointer<UInt32>?
+  ) -> Int32 = {
+    data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
+    identifier
+    in
+    guard let encoded = encoded, let encodedSize = encodedSize,
+      i8xEncodeHadamard256(
         data, dataSize, dataType, dimensions, dimensionCount, context, encoded, encodedSize, params,
         identifier) != 0
     else { return 0 }
@@ -7275,11 +7381,11 @@ extension DynamicGraph {
       public static func i8x(_ format: I8XFormat = .none) -> Codec {
         let codec = Codec(rawValue: format.rawValue)
         let base = codec.intersection(.i8xFormatMask)
+        // Without a packed format, hadamard256 rotates plain row-wise int8 (`i8xEncodeHadamard256`).
         precondition(
           codec.subtracting([.i8xFormatMask, .i8xHadamard256]).isEmpty
-            && base.rawValue.nonzeroBitCount <= 1
-            && (!codec.contains(.i8xHadamard256) || !base.isEmpty),
-          "Select one packed i8x format when using hadamard256")
+            && base.rawValue.nonzeroBitCount <= 1,
+          "Select at most one packed i8x format")
         return codec.union(.i8x)
       }
       var i8xFormat: I8XFormat? {
@@ -7319,6 +7425,8 @@ extension DynamicGraph {
           return contains(.i8xHadamard256) ? i8xXIQ1SEncodeHadamard256 : i8xXIQ1SEncode
         case .iq1m:
           return contains(.i8xHadamard256) ? i8xXIQ1MEncodeHadamard256 : i8xXIQ1MEncode
+        case .some(let format) where format.isEmpty && contains(.i8xHadamard256):
+          return i8xEncodeHadamard256
         default:
           return nil
         }
@@ -7362,6 +7470,8 @@ extension DynamicGraph {
         case .iq1m:
           return contains(.i8xHadamard256)
             ? i8xXIQ1MAndEzm7EncodeHadamard256 : i8xXIQ1MAndEzm7Encode
+        case .some(let format) where format.isEmpty && contains(.i8xHadamard256):
+          return i8xAndEzm7EncodeHadamard256
         default:
           return nil
         }
@@ -7410,6 +7520,8 @@ extension DynamicGraph {
         case .iq1m:
           return contains(.i8xHadamard256)
             ? i8xXIQ1MEncodeWithExternalStoreHadamard256 : i8xXIQ1MEncodeWithExternalStore
+        case .some(let format) where format.isEmpty && contains(.i8xHadamard256):
+          return i8xEncodeWithExternalStoreHadamard256
         default:
           return nil
         }
@@ -7470,6 +7582,8 @@ extension DynamicGraph {
           return contains(.i8xHadamard256)
             ? i8xXIQ1MAndEzm7EncodeWithExternalStoreHadamard256
             : i8xXIQ1MAndEzm7EncodeWithExternalStore
+        case .some(let format) where format.isEmpty && contains(.i8xHadamard256):
+          return i8xAndEzm7EncodeWithExternalStoreHadamard256
         default:
           return nil
         }
