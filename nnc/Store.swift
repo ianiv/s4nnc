@@ -1749,13 +1749,18 @@ private let i8xEncode:
       else { return 0 }
       let qxSubtype = dataType & 0xF00
       guard qxSubtype == Int32(CCV_NNC_QX_8I_ROWWISE) else { return 0 }
+      // A tensor read with .jit from an `.i8x(.hadamard256)` row holds W R. Relabelling it plain
+      // would drop the rotation, so it keeps the Hadamard identifier (as `i8xEncodeHadamard256`
+      // writes it); any other modifier is turned away.
+      let reserved = params.pointee.reserved
+      guard reserved == 0 || reserved == Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) else { return 0 }
       let originalDataType = (dataType & 0xFF) << 12
       let copiedSize = min(encodedSize[0], dataSize)
       memcpy(encoded, data, copiedSize)
       encodedSize[0] = copiedSize
       params.pointee.datatype = originalDataType
       params.pointee.reserved = 0
-      identifier?[0] = 0x8a1e9b
+      identifier?[0] = reserved == 0 ? 0x8a1e9b : 0x8a1e9b | i8xHadamard256Identifier
       return 1
     }
     guard let data = data, let dimensions = dimensions, let encoded = encoded,
@@ -1817,7 +1822,26 @@ private let i8xEncodeHadamard256:
     guard
       dataType == Int32(CCV_64F) || dataType == Int32(CCV_32F) || dataType == Int32(CCV_16F)
         || dataType == Int32(CCV_16BF)
-    else { return 0 }
+    else {
+      // Already W R (read with .jit, as the engine's `TensorData.makeExternalData` does before
+      // writing a tensor back with `.externalData`): copy the payload, as `i8xEncode` and
+      // `i8xXEncode` do. Without this the rewrite stored the QX tensor raw, with no codec, and
+      // loading it into a float parameter failed.
+      guard (dataType & 0xFF000) == Int32(CCV_QX), let data = data, let encoded = encoded,
+        let encodedSize = encodedSize, let params = params, dimensionCount > 0
+      else { return 0 }
+      guard dataType & 0xF00 == Int32(CCV_NNC_QX_8I_ROWWISE),
+        params.pointee.reserved == Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+      else { return 0 }
+      let originalDataType = (dataType & 0xFF) << 12
+      let copiedSize = min(encodedSize[0], dataSize)
+      memcpy(encoded, data, copiedSize)
+      encodedSize[0] = copiedSize
+      params.pointee.datatype = originalDataType
+      params.pointee.reserved = 0
+      identifier?[0] = 0x8a1e9b | i8xHadamard256Identifier
+      return 1
+    }
     guard let data = data, let dimensions = dimensions, let encoded = encoded,
       let encodedSize = encodedSize, dimensionCount > 1
     else { return 0 }
@@ -5540,7 +5564,11 @@ private func i8xDecodeJitWithExternalEagerFile(
         mappedData, length, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     }
-    let rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+    var rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+    if (identifier & i8xHadamard256Identifier) != 0 {
+      // Stored as W R, as in `i8xDecodeJit`: GEMM rotates the activations.
+      rowwiseParams.reserved = Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+    }
     let encodedDataSize = ccv_nnc_tensor_data_size_without_padding(rowwiseParams)
     guard length >= encodedDataSize && decodedSize[0] >= encodedDataSize else {
       let mappedData = store.loadBytes(offset: offset, length: length)
@@ -6015,7 +6043,11 @@ private let i8xDecodeJitWithExternalEagerMmap:
         mappedData, length, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     }
-    let rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+    var rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+    if (identifier & i8xHadamard256Identifier) != 0 {
+      // Stored as W R, as in `i8xDecodeJit`: GEMM rotates the activations.
+      rowwiseParams.reserved = Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+    }
     let encodedDataSize = ccv_nnc_tensor_data_size_without_padding(rowwiseParams)
     guard length >= encodedDataSize && decodedSize[0] >= encodedDataSize else {
       let mappedData = store.loadBytes(offset: offset, length: length)
@@ -6470,7 +6502,11 @@ private let i8xDecodeJitWithExternalOnDemand:
         mappedData, length, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     }
-    let rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+    var rowwiseParams = ccv_nnc_tensor_8i_rowwise(params)
+    if (identifier & i8xHadamard256Identifier) != 0 {
+      // Stored as W R, as in `i8xDecodeJit`: GEMM rotates the activations.
+      rowwiseParams.reserved = Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+    }
     let encodedDataSize = ccv_nnc_tensor_data_size_without_padding(rowwiseParams)
     guard length >= encodedDataSize && decodedSize[0] >= encodedDataSize else {
       let mappedData = store.loadBytes(offset: offset, length: length)
